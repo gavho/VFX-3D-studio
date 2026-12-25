@@ -29,6 +29,7 @@ button.main { background:var(--accent); color:#1a1200; border-color:var(--accent
 #songName { color:var(--dim); max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .row { display:flex; gap:6px; margin-bottom:6px; } .row > * { flex:1; min-width:0; }
 .field { display:block; margin-bottom:6px; color:var(--dim); } .field > * { display:block; width:100%; margin-top:2px; color:var(--text); }
+#ytBox { width:200px; height:200px; margin-bottom:8px; } #ytBox[hidden] { display:none; }
 #types { display:grid; gap:3px; } #types button { text-align:left; }
 .pos { display:grid; grid-template-columns:1fr 48px 48px; gap:3px; margin-bottom:3px; }
 .pos button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
@@ -51,7 +52,7 @@ dialog::backdrop { background:#000a; } dialog h2 { font-size:15px; color:var(--t
 <body>
 <header>
   <h1>VFX 3D Studio</h1>
-  <button id="bSong">Load song</button><span id="songName">No song</span>
+  <button id="bSong">Load song</button><button id="bYt">YouTube</button><span id="songName">No song</span>
   <span class="sep"></span>
   <button id="bStart" aria-label="Go to start" title="Home">⏮</button>
   <button id="bPlay" class="main" title="Space">Play</button>
@@ -66,6 +67,7 @@ dialog::backdrop { background:#000a; } dialog h2 { font-size:15px; color:var(--t
   <button id="bSeq" title="S">Sequence</button>
   <button id="bMirror" title="K">Mirror</button>
   <button id="bAddr" title="P">Address</button>
+  <button id="bShift" title="Move every cue and point to line up with another recording">Shift show</button>
   <button id="bUndo" title="Ctrl+Z">Undo</button>
   <button id="bRedo" title="Ctrl+Y">Redo</button>
   <span class="sep"></span>
@@ -98,6 +100,7 @@ dialog::backdrop { background:#000a; } dialog h2 { font-size:15px; color:var(--t
 </main>
 
 <section id="positions" class="panel" aria-label="Positions">
+  <div id="ytBox" hidden></div>
   <h2>Positions: X and Z in meters</h2>
   <div class="row"><button id="pAll">All</button><button id="pAdd">Add</button><button id="pDel">Delete</button></div>
   <div id="posList"></div>
@@ -207,7 +210,7 @@ function refresh() {
   try { localStorage.setItem('vfx3d-show', JSON.stringify(show)); saveFailed = false; }
   catch { if (!saveFailed) toast('Autosave failed. Use Save show to keep your work.'); saveFailed = true; }
   $('bUndo').disabled = !undo.length; $('bRedo').disabled = !redo.length;
-  $('songName').textContent = song ? show.song : show.song ? 'Reload: ' + show.song : 'No song';
+  $('songName').textContent = song || yt ? show.song : show.song ? 'Reload: ' + show.song : 'No song';
   $('songName').title = show.song;
   renderPositions(); renderRows(); dirty = true;
 }
@@ -218,19 +221,43 @@ function toast(msg) { $('toast').textContent = msg; clearTimeout(toastTimer); to
 let ac, gain, song = null, peaks = null, source = null, playing = false, pos = 0, startPos = 0, startAt = 0;
 const PEAK_RATE = 400;
 const clockNow = () => song ? ac.currentTime - (ac.outputLatency || 0) : performance.now() / 1000;
-const now = () => playing ? Math.max(startPos, startPos + clockNow() - startAt) : pos;
-const showLength = () => Math.max(60, song ? song.duration : 0, ...show.cues.map(c => eventTime(c) + cueFx(c).end + 2));
+const now = () => playing ? yt ? ytNow() : Math.max(startPos, startPos + clockNow() - startAt) : pos;
+const showLength = () => Math.max(60, song ? song.duration : yt ? yt.getDuration() : 0, ...show.cues.map(c => eventTime(c) + cueFx(c).end + 2));
 function startAudio() {
   startPos = pos;
-  if (song) {
+  if (yt) { yt.seekTo(pos, true); yt.playVideo(); ytClock = { raw: yt.getCurrentTime(), t: pos, at: performance.now() / 1000 }; }
+  else if (song) {
     ac.resume(); startAt = ac.currentTime;
     if (pos < song.duration) { source = ac.createBufferSource(); source.buffer = song; source.connect(gain); source.start(0, pos); }
   } else startAt = clockNow();
 }
 function stopAudio() { if (source) { source.stop(); source = null; } }
 function play() { if (pos >= showLength() - .01) pos = 0; startAudio(); playing = true; $('bPlay').textContent = 'Pause'; dirty = true; }
-function pause() { pos = now(); playing = false; stopAudio(); $('bPlay').textContent = 'Play'; dirty = true; }
+function pause() { pos = now(); playing = false; stopAudio(); if (yt) yt.pauseVideo(); $('bPlay').textContent = 'Play'; dirty = true; }
 function seek(t) { pos = clamp(t, 0, showLength()); if (playing) { stopAudio(); startAudio(); } dirty = true; }
+function dropSong() { if (playing) pause(); song = peaks = null; if (yt) { yt.destroy(); yt = null; } $('ytBox').hidden = true; }
+
+/* YouTube as the song: the official player supplies the sound, so there is no waveform. */
+let yt = null, ytClock, ytApi;
+const ytId = s => (String(s).match(/^https:\/\/(?:youtu\.be\/|(?:www\.|m\.)?youtube\.com\/watch\?(?:.*&)?v=)([\w-]{11})(?![\w-])/) || [])[1];
+// The player reports its time in steps, so run between reports, and hold still if it stalls or shows an ad.
+function ytNow() {
+  const raw = yt.getCurrentTime(), at = performance.now() / 1000;
+  if (raw !== ytClock.raw) { const est = ytClock.t + at - ytClock.at; ytClock = { raw, at, t: Math.abs(raw - est) < .06 ? est : raw }; }
+  return ytClock.t + Math.min(at - ytClock.at, .5);
+}
+async function loadYt(link) {
+  const id = ytId(link); if (!id) return toast('That is not a YouTube video link.');
+  dropSong(); toast('Loading the YouTube player…');
+  ytApi ||= new Promise((ok, no) => { window.onYouTubeIframeAPIReady = ok; const s = document.createElement('script'); s.src = 'https://www.youtube.com/iframe_api'; s.onerror = no; document.head.append(s); });
+  try { await ytApi; } catch { ytApi = null; return toast('Could not reach YouTube. The show still plays without sound.'); }
+  $('ytBox').innerHTML = '<div id="ytFrame"></div>'; $('ytBox').hidden = false;
+  const player = new YT.Player('ytFrame', { width: 200, height: 200, videoId: id, playerVars: { playsinline: 1, rel: 0 }, events: {
+    onReady: () => { yt = player; yt.setVolume($('vol').value * 100); show.song = 'https://youtu.be/' + id; refresh(); fitTime(); toast('YouTube song ready.'); },
+    onStateChange: e => { if (yt !== player) return; if (e.data === 1 && !playing) { pos = yt.getCurrentTime(); play(); } else if ((e.data === 2 || e.data === 0) && playing) pause(); },
+    onError: () => { dropSong(); refresh(); toast('YouTube will not play that video here. Load an audio file instead.'); },
+  } });
+}
 async function loadSong(file) {
   if (playing) pause();
   if (!ac) { ac = new AudioContext(); gain = ac.createGain(); gain.gain.value = +$('vol').value; gain.connect(ac.destination); }
@@ -239,7 +266,7 @@ async function loadSong(file) {
   try { buf = await ac.decodeAudioData(await file.arrayBuffer()); }
   catch { return toast('Could not read ' + file.name + '. Try MP3, WAV, M4A or OGG.'); }
   if (playing) pause();
-  song = buf; peaks = new Float32Array(Math.ceil(buf.duration * PEAK_RATE) + 1);
+  dropSong(); song = buf; peaks = new Float32Array(Math.ceil(buf.duration * PEAK_RATE) + 1);
   for (let c = 0; c < buf.numberOfChannels; c++) {
     const d = buf.getChannelData(c);
     for (let i = 0; i < d.length; i++) { const b = i / buf.sampleRate * PEAK_RATE | 0, v = Math.abs(d[i]); if (v > peaks[b]) peaks[b] = v; }
@@ -328,8 +355,13 @@ async function address() {
   change(() => assignAddresses(show.cues, show.positions, Math.max(1, Math.round(r.pins)), Math.max(0, Math.round(r.first))));
   toast('Every cue has its own pin. Each position starts a new module.');
 }
+async function shift() {
+  const r = await ask('Shift show', [['by', 'Seconds to move everything, negative is earlier', 0]]); if (!r || !r.by) return;
+  if (Math.min(...show.cues.map(c => c.time), ...show.marks.map(m => m.t)) + r.by < 0) return toast('That would push cues before 0:00, so nothing moved.');
+  change(() => { for (const c of show.cues) c.time = round3(c.time + r.by); for (const m of show.marks) m.t = round3(m.t + r.by); });
+}
 async function beats() {
-  if (!song) return toast('Load a song first.');
+  if (!song) return toast(yt ? 'YouTube does not share its audio with the page. Press I to mark points, or load an audio file.' : 'Load a song first.');
   const r = await ask('Find beats', [['sens', 'Sensitivity, 1 to 10', 5], ['gap', 'Minimum seconds between points', .3], ['mode', 'Existing points', ['Keep', 'Replace']]]); if (!r) return;
   const mono = new Float32Array(song.length);
   for (let c = 0; c < song.numberOfChannels; c++) { const d = song.getChannelData(c); for (let i = 0; i < d.length; i++) mono[i] += d[i] / song.numberOfChannels; }
@@ -339,11 +371,11 @@ async function beats() {
 }
 function ask(title, fields) {
   const d = $('dlg');
-  d.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2>${fields.map(([k, label, v]) => `<label class="field">${esc(label)}${Array.isArray(v) ? `<select name="${k}">${v.map(o => `<option>${esc(o)}</option>`).join('')}</select>` : `<input name="${k}" type="number" step="any" required value="${v}">`}</label>`).join('')}<div class="row"><button class="main" value="ok">Apply</button><button value="cancel" formnovalidate>Cancel</button></div></form>`;
+  d.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2>${fields.map(([k, label, v]) => `<label class="field">${esc(label)}${Array.isArray(v) ? `<select name="${k}">${v.map(o => `<option>${esc(o)}</option>`).join('')}</select>` : `<input name="${k}" ${typeof v === 'string' ? 'type="text"' : 'type="number" step="any"'} required value="${esc(v)}">`}</label>`).join('')}<div class="row"><button class="main" value="ok">Apply</button><button value="cancel" formnovalidate>Cancel</button></div></form>`;
   d.returnValue = ''; d.showModal();
   return new Promise(done => d.addEventListener('close', () => {
     if (d.returnValue !== 'ok') return done(null);
-    const o = {}; for (const [k, , v] of fields) { const val = d.querySelector(`[name=${k}]`).value; o[k] = Array.isArray(v) ? val : +val; }
+    const o = {}; for (const [k, , v] of fields) { const val = d.querySelector(`[name=${k}]`).value; o[k] = typeof v === 'number' ? +val : val; }
     done(o);
   }, { once: true }));
 }
@@ -402,10 +434,11 @@ async function openFile(file) {
   try {
     const text = await file.text();
     if (/^\s*\{/.test(text)) {
-      const s = cleanShow(JSON.parse(text)), same = song && s.song === show.song;
+      const s = cleanShow(JSON.parse(text)), same = (song || yt) && s.song === show.song;
       if (playing) pause();
-      if (!same) { song = null; peaks = null; }
+      if (!same) dropSong();
       change(() => show = s); pos = 0; fitTime();
+      if (!same && ytId(s.song)) return loadYt(s.song);
       return toast(s.song && !same ? 'Show opened. Now load the song: ' + s.song : 'Show opened.');
     }
     const { cues, skipped, angleIgnored } = cuesFromCsv(text);
@@ -429,11 +462,11 @@ function renderPositions() {
 // shortcut: every row is redrawn on each change, virtualize if shows pass about 2,000 cues
 function renderRows() {
   const a = document.activeElement, key = a && a.dataset && a.dataset.f ? [a.closest('tr').dataset.id, a.dataset.f] : null;
-  const opts = show.positions.map(p => [p.id, esc(p.name)]);
+  const names = new Map(show.positions.map(p => [p.id, esc(p.name)]));
   const inp = (f, v, extra = '') => `<input data-f="${f}" value="${esc(v)}" aria-label="${f}" ${extra}>`;
   $('rows').innerHTML = show.cues.map((c, i) => {
     const f = cueFx(c), e = eventTime(c);
-    return `<tr data-id="${c.id}" class="${sel.cues.has(c.id) ? 'sel' : ''}"><td>${i + 1}</td><td class="${e < 0 ? 'bad' : ''}" ${e < 0 ? 'title="Must fire before the show starts"' : ''}>${fmt(e)}</td><td>${inp('time', fmt(c.time))}</td><td><select data-f="pos" aria-label="position">${opts.map(([id, n]) => `<option value="${id}" ${id === c.pos ? 'selected' : ''}>${n}</option>`).join('')}</select></td><td>${inp('desc', c.desc, f.known ? '' : 'class="bad" title="Unknown type, previewed as a peony"')}</td><td>${inp('pan', c.pan)}</td><td>${inp('tilt', c.tilt)}</td><td>${inp('prefire', f.prefire, `title="${c.prefire == null ? 'Estimate. Type the supplier value.' : 'Your value. Clear it to use the estimate.'}"`)}</td><td>${f.duration}</td><td>${inp('rail', c.rail)}</td><td>${inp('pin', c.pin)}</td><td>${inp('notes', c.notes)}</td></tr>`;
+    return `<tr data-id="${c.id}" class="${sel.cues.has(c.id) ? 'sel' : ''}"><td>${i + 1}</td><td class="${e < 0 ? 'bad' : ''}" ${e < 0 ? 'title="Must fire before the show starts"' : ''}>${fmt(e)}</td><td>${inp('time', fmt(c.time))}</td><td><select data-f="pos" aria-label="position"><option value="${c.pos}">${names.get(c.pos)}</option></select></td><td>${inp('desc', c.desc, f.known ? '' : 'class="bad" title="Unknown type, previewed as a peony"')}</td><td>${inp('pan', c.pan)}</td><td>${inp('tilt', c.tilt)}</td><td>${inp('prefire', f.prefire, `title="${c.prefire == null ? 'Estimate. Type the supplier value.' : 'Your value. Clear it to use the estimate.'}"`)}</td><td>${f.duration}</td><td>${inp('rail', c.rail)}</td><td>${inp('pin', c.pin)}</td><td>${inp('notes', c.notes)}</td></tr>`;
   }).join('');
   $('empty').hidden = !!show.cues.length;
   if (key) { const el = document.querySelector(`tr[data-id="${key[0]}"] [data-f="${key[1]}"]`); if (el) el.focus({ preventScroll: true }); }
@@ -443,6 +476,12 @@ function markSelection() {
   for (const b of $('posList').querySelectorAll('button')) b.setAttribute('aria-pressed', sel.pos.has(+b.dataset.pos));
   dirty = true;
 }
+// Position menus hold only their current choice until used: full lists in every row made big shows slow.
+function fillMenu(e) {
+  const s = e.target; if (s.dataset.f !== 'pos' || s.options.length > 1) return;
+  const v = s.value; s.innerHTML = show.positions.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join(''); s.value = v;
+}
+$('rows').addEventListener('pointerdown', fillMenu); $('rows').addEventListener('focusin', fillMenu);
 let lastRow = null;
 $('rows').addEventListener('pointerdown', e => {
   const tr = e.target.closest('tr'); if (!tr) return;
@@ -632,7 +671,7 @@ function drawTime(t) {
   if (peaks) {
     const mid = (RULER + WAVE) / 2, amp = (WAVE - RULER) / 2 - 3; c.fillStyle = '#5f86b8';
     for (let x = LABEL; x < w; x++) { let b = Math.floor(xt(x) * PEAK_RATE), e = Math.max(b + 1, xt(x + 1) * PEAK_RATE), v = 0; if (b >= peaks.length) break; for (; b < e; b++) if (peaks[b] > v) v = peaks[b]; c.fillRect(x, mid - v * amp, 1, Math.max(1, 2 * v * amp)); }
-  } else { c.fillStyle = '#98a1b0'; c.fillText('Load a song or drop one here', LABEL + 12, (RULER + WAVE) / 2); }
+  } else { c.fillStyle = '#98a1b0'; c.fillText(yt ? 'Playing from YouTube, no waveform' : 'Load a song or drop one here', LABEL + 12, (RULER + WAVE) / 2); }
   for (const m of show.marks) { const x = tx(m.t), on = sel.marks.has(m.id); c.fillStyle = on ? '#ffb545' : '#8f6f3a'; c.fillRect(x - .5, RULER, on ? 2 : 1, h); c.beginPath(); c.moveTo(x - 5, RULER); c.lineTo(x + 5, RULER); c.lineTo(x, RULER + 8); c.fill(); }
   const lane = new Map(show.positions.map((p, i) => [p.id, WAVE + (i + .5) * lh]));
   for (const q of show.cues) {
@@ -719,16 +758,17 @@ function help() {
 }
 const on = (id, fn) => $(id).addEventListener('click', fn);
 on('bSong', () => $('fSong').click()); on('bOpen', () => $('fShow').click()); on('bPlay', togglePlay); on('bStart', () => { seek(0); tl.t0 = 0; });
-on('bMark', () => addMark(now())); on('bBeats', beats); on('bFan', fan); on('bSeq', sequence); on('bMirror', mirror); on('bAddr', address);
+on('bMark', () => addMark(now())); on('bBeats', beats); on('bFan', fan); on('bSeq', sequence); on('bMirror', mirror); on('bAddr', address); on('bShift', shift);
+on('bYt', async () => { const r = await ask('Play a YouTube song', [['link', 'Video link', ytId(show.song) ? show.song : '']]); if (r) loadYt(r.link.trim()); });
 on('bUndo', () => travel(undo, redo)); on('bRedo', () => travel(redo, undo)); on('bHelp', help);
 on('bSave', () => download('show.json', JSON.stringify(show, null, 1), 'application/json'));
 on('bCsv', () => { if (!show.cues.length) return toast('Add cues first.'); download('show.csv', toCsv(show), 'text/csv'); const early = show.cues.filter(c => eventTime(c) < 0).length; toast(early ? early + ' cues must fire before 0:00. Fix the red event times.' : 'CSV exported. Prefire values you did not type in are estimates.'); });
-on('bNew', () => { if (playing) pause(); change(() => { const s = show.song; show = blankShow(); if (song) show.song = s; }); pos = 0; fitTime(); toast('New show. Undo brings the old one back.'); });
+on('bNew', () => { if (playing) pause(); change(() => { const s = show.song; show = blankShow(); if (song || yt) show.song = s; }); pos = 0; fitTime(); toast('New show. Undo brings the old one back.'); });
 on('pAll', () => { const all = sel.pos.size === show.positions.length; sel.pos.clear(); if (!all) show.positions.forEach(p => sel.pos.add(p.id)); markSelection(); });
 on('pAdd', addPosition); on('pDel', deletePositions);
 on('vFront', () => { Object.assign(cam, FRONT); dirty = true; }); on('vTop', () => { Object.assign(cam, TOP); dirty = true; });
 $('unlock').addEventListener('change', e => { if (e.target.checked) { Object.assign(cam, TOP); dirty = true; } }); // front view is too shallow to drag along the ground
-$('vol').addEventListener('input', e => { if (gain) gain.gain.value = +e.target.value; });
+$('vol').addEventListener('input', e => { if (gain) gain.gain.value = +e.target.value; if (yt) yt.setVolume(e.target.value * 100); });
 $('fSong').addEventListener('change', e => { if (e.target.files[0]) loadSong(e.target.files[0]); e.target.value = ''; });
 $('fShow').addEventListener('change', e => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value = ''; });
 $('custom').addEventListener('submit', e => { e.preventDefault(); insert($('desc').value); });
@@ -783,6 +823,7 @@ function frame() {
 show = blankShow();
 try { const s = localStorage.getItem('vfx3d-show'); if (s) show = cleanShow(JSON.parse(s)); } catch { toast('The autosaved show was unreadable, so a new one was started.'); }
 refresh(); fitTime(); frame();
+if (ytId(show.song)) loadYt(show.song);
 
 /* Self-check: open index.html#test and read the console. */
 function selfTest() {
@@ -798,6 +839,7 @@ function selfTest() {
   eq(cuesFromCsv('eventTime\tdescription\n1500\tComet').cues[0].time, 1.5, 'internal names use ms');
   const many = Array.from({ length: 5 }, (_, i) => ({ id: i, time: i + 5, desc: 'Comet', pos: i < 3 ? 1 : 2 }));
   assignAddresses(many, [{ id: 1 }, { id: 2 }], 2, 1); eq(many.map(c => c.rail + '-' + c.pin), ['1-1', '1-2', '2-1', '3-1', '3-2'], 'addresses');
+  eq([ytId('https://youtu.be/aIMqGNRyOqM?si=x'), ytId('https://www.youtube.com/watch?t=1&v=aIMqGNRyOqM'), ytId('https://evil.com/watch?v=aIMqGNRyOqM')], ['aIMqGNRyOqM', 'aIMqGNRyOqM', undefined], 'YouTube links');
   const rate = 44100, d = new Float32Array(rate * 5); for (const b of [1, 2, 3, 4]) for (let i = 0; i < 4000; i++) d[b * rate + i] = Math.sin(i * .012) * Math.exp(-i / 900);
   const o = findOnsets(d, rate, 5, .3); eq(o.map(Math.round), [1, 2, 3, 4], 'beats'); eq(o.every(t => Math.abs(t - Math.round(t)) < .03), true, 'beat accuracy');
   console.log('self-test passed'); return 'passed';
